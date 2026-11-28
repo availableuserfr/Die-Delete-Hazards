@@ -1,5 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/ui/GeodeUI.hpp>
+#include <unordered_map> // NEW: for per-level tracking
+#include <unordered_set> // NEW: for per-level tracking
 
 using namespace geode::prelude;
 
@@ -11,6 +13,11 @@ using namespace geode::prelude;
 #define EXPLOSION_WITHOUT_PARTICLES Mod::get()->getSettingValue<bool>("Explosion Without Particles") //Explosion Without Particles
 #define SPAWN_PARTICLE Mod::get()->getSettingValue<std::string>("Spawn Particle") // Spawn Particle
 #define DESTROY_SFX Mod::get()->getSettingValue<int>("Destroy SFX") // Remain Ones Destroy SFX
+
+// NEW: remembers which object indices were destroyed, per level ID.
+// Plain in-memory data (not saved to disk), so it's wiped the moment
+// Geometry Dash's process ends and is relaunched.
+static std::unordered_map<int, std::unordered_set<int>> g_destroyedPerLevel;
 
 #include <Geode/modify/GameObject.hpp>
 class $modify(GameObjectExt, GameObject) {
@@ -38,6 +45,41 @@ class $modify(PlayLayerExt, PlayLayer) {
 		).c_str());
 	}
 
+	// NEW: identifies the current level for the persistence map.
+	// Uses the level's ID; local/created levels still get their own
+	// unique m_levelID, so this works for both online and local levels.
+	int currentLevelKey() {
+		return this->m_level ? this->m_level->m_levelID : 0;
+	}
+
+	// NEW: silently destroys a single object, without sound/particles/
+	// animation, and marks it as destroyed. Used to replay previously
+	// destroyed hazards when the level is (re)entered.
+	void silentlyDestroy(GameObject* obj) {
+		if (!obj) return;
+		auto oldid = obj->m_objectID;
+		obj->m_objectID = 143;
+		obj->customSetup();
+		obj->destroyObject();
+		obj->m_objectID = oldid;
+		obj->customSetup();
+		obj->setUserObject("destroyed"_spr, CCNode::create());
+	}
+
+	// NEW: re-applies any hazards already destroyed earlier this game
+	// session for this exact level, so leaving and coming back keeps
+	// them gone.
+	void restorePreviouslyDestroyed() {
+		auto it = g_destroyedPerLevel.find(currentLevelKey());
+		if (it == g_destroyedPerLevel.end() || !m_objects) return;
+
+		for (int idx : it->second) {
+			if (idx < 0 || idx >= (int)m_objects->count()) continue;
+			auto obj = typeinfo_cast<GameObject*>(m_objects->objectAtIndex(idx));
+			silentlyDestroy(obj);
+		}
+	}
+
 	void setupHasCompleted() {
 		PlayLayer::setupHasCompleted();
 
@@ -62,6 +104,8 @@ class $modify(PlayLayerExt, PlayLayer) {
 		}
 		m_fields->m_remainObjectsStateLabel->setTag(MAX_TO_DESTROY);
 		updateRemainObjectsLabel();
+
+		restorePreviouslyDestroyed(); // NEW
 	}
 
 	void createObjectExplosion(PlayerObject* player, GameObject* obj) {
@@ -132,6 +176,16 @@ class $modify(PlayLayerExt, PlayLayer) {
 		obj->customSetup();
 
 		obj->setUserObject("destroyed"_spr, CCNode::create());
+
+		// NEW: remember this object (by its index in the level's object
+		// list) so it stays destroyed if you leave and re-enter the level,
+		// as long as Geometry Dash itself isn't closed.
+		if (m_objects) {
+			int idx = m_objects->indexOfObject(obj);
+			if (idx != -1) {
+				g_destroyedPerLevel[currentLevelKey()].insert(idx);
+			}
+		}
 
 		FMODAudioEngine::get()->playEffect(
 			MusicDownloadManager::sharedState()->pathForSFX(DESTROY_SFX)//"sfx/s886.ogg");
